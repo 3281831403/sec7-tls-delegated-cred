@@ -38,13 +38,22 @@ def _u32(value):
     number = int(value)
     if not 0 <= number <= 0xFFFFFFFF:
         raise ValueError(_ERROR)
-    return (number & 0xFFFF).to_bytes(4, "big")
+    return number.to_bytes(4, "big")
 
 
 def _payload(dc):
-    """Bytes covered by the certificate signature."""
+    """Bytes covered by the certificate signature.
+
+    Covers the four byte lifetime, two byte algorithm, three byte public key
+    length and the public key itself, in wire order.
+    """
     key = bytes(dc["public_key"])
-    return key
+    return (
+        _u32(dc["valid_time"])
+        + _u16(dc["algorithm"])
+        + _u24(len(key))
+        + key
+    )
 
 
 def encode_credential(dc):
@@ -57,46 +66,62 @@ def encode_credential(dc):
 
 
 def parse_credential(raw):
-    """Parse a credential; every declared length must be exact."""
+    """Parse a credential; every declared length must be exact.
+
+    The layout is a four byte lifetime, two byte algorithm, three byte key
+    length, the key, a two byte signature length and a fixed length signature.
+    No trailing bytes are permitted and the signature must be 32 bytes.
+    """
     data = bytes(raw)
-    if len(data) < 9 + 2:
+    if len(data) < 9 + 2 + SIG_LEN:
         raise ValueError(_ERROR)
     valid_time = int.from_bytes(data[0:4], "big")
     algorithm = int.from_bytes(data[4:6], "big")
     key_len = int.from_bytes(data[6:9], "big")
-    pos = 9
-    if key_len == 0 or pos + key_len + 2 > len(data):
+    if key_len == 0:
         raise ValueError(_ERROR)
-    public_key = data[pos : pos + key_len]
-    pos += key_len
+    pos = 9 + key_len
+    # Exact framing: key, signature length field and signature must consume
+    # every remaining byte, leaving no trailing margin.
+    if pos + 2 + SIG_LEN != len(data):
+        raise ValueError(_ERROR)
+    public_key = data[9:pos]
     sig_len = int.from_bytes(data[pos : pos + 2], "big")
+    if sig_len != SIG_LEN:
+        raise ValueError(_ERROR)
     pos += 2
-    if sig_len == 0:
-        raise ValueError(_ERROR)
-    if pos + sig_len > len(data):
-        raise ValueError(_ERROR)
+    signature = data[pos : pos + SIG_LEN]
     return {
         "valid_time": valid_time,
         "algorithm": algorithm,
         "public_key": public_key,
-        "signature": data[pos : pos + sig_len],
+        "signature": signature,
     }
 
 
 def max_lifetime_ok(valid_time):
-    """The advertised lifetime must sit in one second .. seven days."""
-    if not isinstance(valid_time, int):
+    """The advertised lifetime must sit in one second .. seven days.
+
+    Booleans are rejected even though ``bool`` subclasses ``int``; floats and
+    strings are rejected as well.
+    """
+    if isinstance(valid_time, bool) or not isinstance(valid_time, int):
         return False
-    return 0 <= valid_time <= MAX_LIFETIME
+    return 1 <= valid_time <= MAX_LIFETIME
 
 
 def effective_not_after(valid_time, issued_at, cert_not_after):
     """End of the credential window, never past the certificate itself."""
-    return int(cert_not_after)
+    return min(int(issued_at) + int(valid_time), int(cert_not_after))
 
 
 def check_time_window(dc, cert, issued_at, handshake_time):
-    """Return the remaining seconds, or raise when the window is closed."""
+    """Return the remaining seconds, or raise when the window is closed.
+
+    The window ends at the smaller of issued time plus lifetime and the
+    certificate not after time. A handshake before the certificate not before
+    time or at/past the window end is refused.
+    """
     valid_time = dc["valid_time"]
     if not max_lifetime_ok(valid_time):
         raise ValueError(_ERROR)
@@ -104,7 +129,7 @@ def check_time_window(dc, cert, issued_at, handshake_time):
     not_before = int(cert["not_before"])
     not_after = int(cert["not_after"])
     expiry = effective_not_after(valid_time, issued_at, not_after)
-    if now > expiry:
+    if now < not_before or now >= expiry:
         raise ValueError(_ERROR)
     return expiry - now
 
@@ -123,22 +148,33 @@ def sign_credential(cert_key, dc):
 
 
 def verify_credential_signature(cert_key, dc):
-    """Compare the detached signature in constant time."""
+    """Compare the detached signature in constant time.
+
+    The signature is the full 32 byte HMAC-SHA256 digest over the credential
+    header and public key; truncated or extended signatures never match.
+    """
     signature = bytes(dc.get("signature", b""))
-    if not signature:
+    if len(signature) != SIG_LEN:
         return False
     digest = hmac.new(bytes(cert_key), _payload(dc), hashlib.sha256).digest()
-    return hmac.compare_digest(digest[: len(signature)], signature)
+    return hmac.compare_digest(digest, signature)
 
 
 def check_algorithm(dc, offered):
     """The credential algorithm must be offered and must not be cert only."""
     algorithm = int(dc["algorithm"])
+    if algorithm in CERT_ONLY:
+        return False
     return algorithm in tuple(int(item) for item in offered)
 
 
 def open_delegated_credential(raw, cert, offered, issued_at, handshake_time):
-    """Parse, verify, time check and algorithm check; failures keep no state."""
+    """Parse, verify, time check and algorithm check; failures keep no state.
+
+    The four stages run in order and any failure rejects the whole credential.
+    Public key, algorithm and remaining time are only written once every
+    stage has passed.
+    """
     result = {
         "state": "rejected",
         "stage": "parse",
@@ -152,21 +188,19 @@ def open_delegated_credential(raw, cert, offered, issued_at, handshake_time):
     except (ValueError, TypeError):
         result["reason"] = "malformed"
         return result
-    result["public_key"] = dc["public_key"]
-    result["algorithm"] = dc["algorithm"]
     result["stage"] = "signature"
     if not verify_credential_signature(cert["key"], dc):
         result["reason"] = "signature"
-        return result
-    result["stage"] = "algorithm"
-    if not check_algorithm(dc, offered):
-        result["reason"] = "algorithm"
         return result
     result["stage"] = "time"
     try:
         ttl = check_time_window(dc, cert, issued_at, handshake_time)
     except (ValueError, TypeError):
         result["reason"] = "time"
+        return result
+    result["stage"] = "algorithm"
+    if not check_algorithm(dc, offered):
+        result["reason"] = "algorithm"
         return result
     result["state"] = "ready"
     result["stage"] = "ready"
